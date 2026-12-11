@@ -30,6 +30,13 @@ Gladys before reporting a problem.
 
 In scope: the code of this repository and the Docker image it publishes.
 
+The integration talks only to the BiSecur gateway, on the local network (TCP
+port 4000, unencrypted: that is the protocol of the gateway). The gateway user
+name and password are part of the Gladys configuration; they are sent to the
+gateway at each login and never written to the logs. Nothing is stored in
+`/data`. No Internet service is contacted.
+
 Out of scope: Gladys Assistant itself (see its
 [security policy](https://github.com/GladysAssistant/Gladys/security/policy)),
-and the third-party services and devices the integration talks to.
+the BiSecur gateway and its firmware (keep it off the Internet), and the
+Hörmann services.

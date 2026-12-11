@@ -32,15 +32,19 @@ pushing.
 
 ```
 index.js                          SDK wiring only: handlers registered before connect()
-src/devices/index.js              registry of the device blueprints + dispatch helpers
-src/devices/<type>.js             one device type per file (buildDevice, onPoll, onSetValue...)
+src/protocol.js                   BiSecur frames (hex text over TCP), checksums, payloads (pure)
+src/gateway.js                    TCP client: queue, spacing, session, re-login, LOGOUT
+src/app.js                        groups -> doors, own timer, guarded commands, handlers
+src/devices.js                    group -> Gladys device, feature values (pure)
 src/scenes.js                     scene action handlers (manifest `scene_actions`)
 src/widgets.js                    dashboard widget handlers (manifest `widgets`)
 src/config.js                     DEFAULT_CONFIG (mirrors the manifest defaults) + normalization
-src/weather.js                    example driver (Open-Meteo)
+src/i18n.js                       every text, in en / fr / de / es
 gladys-assistant-integration.json manifest: name, config_schema, actions, image...
-docs/en.md, docs/fr.md            user documentation, re-hosted by Gladys (mandatory)
-test/                             node --test, against the SDK's fake Gladys (integration-sdk/testing)
+docs/{en,fr,de,es}.md             user documentation, re-hosted by Gladys (mandatory)
+test/                             node --test, against the SDK's fake Gladys and a fake
+                                  gateway (test/helpers/fakeGateway.js, TCP on 127.0.0.1)
+test/fixtures/real-frames.json    frames captured on real gateways (bisdk, MAC anonymized)
 .github/scripts/release.mjs       release helpers (manifest bump, changelog), tested in test/
 ```
 
@@ -259,3 +263,35 @@ long, et sur un « Sie »/« Ihr… » de politesse en allemand. Le store exige 
 - Docs `en`, `fr`, `de`, `es` avec les mêmes sections.
 - Chauffe, ouverture, sécurité : ne rien rendre pilotable « comme un thermostat » ou par un assistant
   vocal quand une erreur serait dangereuse (leçon d'OctoPrint).
+
+## BiSecur : protocole et pièges
+
+Sources : `halacs/BiSecur` (`docs/PROTOCOL.md`, le plus complet), `bisdk/sdk` (trames réelles,
+reprises en fixtures), `skelsec/pysecur3`, `smar000/bisecur2mqtt`. Développé **sans passerelle** :
+tout est vérifié contre ces sources et un faux serveur, rien sur du vrai matériel.
+
+- Sur le fil, chaque trame est le **texte hexadécimal majuscule** d'une trame binaire, sans
+  séparateur : la longueur MCP (octets 12-13) donne la frontière. Deux sommes de contrôle : celle
+  du MCP (longueur + octets) et celle de l'enveloppe (somme des **codes ASCII** du texte hex).
+- La passerelle exige son adresse MAC en destination dans les sources connues ; l'intégration
+  envoie `000000000000` tant qu'elle ne la connaît pas et l'apprend de la source de la première
+  réponse. **Non vérifié** sur une vraie passerelle : d'où le champ MAC facultatif.
+- Une seule commande d'action : `SET_STATE [port, 0xFF]`, une **impulsion** (ouvre, arrête, ferme,
+  arrête). Ouvrir / Fermer / Arrêter relisent la porte (`HM_GET_TRANSITION`) juste avant et
+  n'envoient l'impulsion que si elle fait ce qui est demandé ; arrêtée à mi-course ou sans retour
+  d'état, seul « Impulsion » part. Ne jamais assouplir cette garde.
+- `HM_GET_TRANSITION` : position 0-200, bits HCP **petit-boutiste** (0 ouvert, 1 fermé, 5 vers la
+  fermeture, 6 en mouvement). Environ 20 % de PORT_ERROR transitoires : trois de suite seulement
+  font une porte « sans retour d'état » (retentée toutes les 10 min). Un port appris en copiant
+  une télécommande répond toujours PORT_ERROR, y compris à `SET_STATE`, **mais la porte bouge** :
+  PORT_ERROR sur `SET_STATE` vaut succès.
+- La passerelle coupe la connexion sous des requêtes trop rapides (≥ 100 ms entre commandes,
+  ≥ 2 s entre lectures d'une même porte) : file unique, une connexion, intervalle minimal 5 s.
+- Session d'environ 30 min ; INVALID_TOKEN, PERMISSION_DENIED ou un LOGOUT spontané → reconnexion
+  une fois. Avant la réponse à LOGIN, la passerelle envoie un LOGOUT par session périmée : les
+  ignorer. Toujours LOGOUT à l'arrêt (places de session limitées).
+- LOGIN_FAILED met en pause jusqu'au prochain changement de configuration ou « Tester la
+  connexion ».
+- Découverte UDP (4001/4002, diffusion) impossible dans le bac à sable : adresse saisie.
+- `GET_GROUPS` avec `FORUSER` = l'identifiant renvoyé par LOGIN : l'utilisateur ne voit que ses
+  portes. Un groupe sans port de porte (lumière seule) n'est pas publié.
