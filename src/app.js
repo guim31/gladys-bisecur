@@ -122,6 +122,8 @@ export class BisecurApp {
     if (await this.refreshGroups()) {
       this.logger.info(`Connected to the BiSecur gateway, ${this.groups.length} door(s)`);
       await this.publishDiscovered();
+    } else {
+      await this.markOffline();
     }
     await this.runCycle();
     if (generation === this.generation) this.schedule();
@@ -428,6 +430,8 @@ export class BisecurApp {
 
   /** Updates the tracked state from a reading; fires the scene triggers. */
   track(door, reading, now) {
+    const trackedAt = door.trackedAt;
+    door.trackedAt = now;
     door.position = reading.position;
     door.fault = reading.fault;
     if (reading.status !== door.status) {
@@ -447,11 +451,14 @@ export class BisecurApp {
       // start fires after the chosen time of observation, never in a burst.
       door.openSince = now;
     }
-    // Only the longest milestone passed fires: after an outage, no burst.
     const passed = OPEN_MILESTONES.filter((minutes) => now - door.openSince >= minutes * 60_000);
     const fresh = passed.filter((minutes) => !door.fired.has(minutes));
     for (const minutes of passed) door.fired.add(minutes);
-    if (fresh.length) this.fireOpenTooLong(door, fresh.at(-1));
+    // After a long gap without reading (outage), only the longest milestone
+    // fires: no burst. In normal polling, every milestone fires.
+    const gap = now - (trackedAt ?? now);
+    const collapse = gap > 2 * this.config.pollIntervalMs + 60_000;
+    for (const minutes of collapse ? fresh.slice(-1) : fresh) this.fireOpenTooLong(door, minutes);
   }
 
   fireOpenTooLong(door, minutes) {
@@ -653,11 +660,19 @@ export class BisecurApp {
         throw new ActionFailure(MESSAGES.commandsDisabled);
       }
       this.logger.info(`Command ${command} for ${door.name} (${origin})`);
-      door.impulseAt = this.now();
+      const isMain = plan.port === portsOf(group).main;
+      // Unknown outcome on a timeout: count it as an impulse.
+      door.pendingImpulse = isMain ? this.now() : undefined;
       const reading = await client.setState(plan.port);
+      // The settle window only follows an impulse of the door itself (not
+      // the light).
+      if (isMain) door.impulseAt = this.now();
       if (reading && plan.port === portsOf(group).feedback) this.track(door, reading, this.now());
     } catch (err) {
       if (err instanceof ActionFailure) throw err;
+      if (err instanceof GatewayError && err.kind === 'timeout' && door.pendingImpulse) {
+        door.impulseAt = door.pendingImpulse;
+      }
       this.logger.warn(`Command ${command} for ${door.name} failed: ${err.message}`);
       if (err instanceof GatewayError && this.handleServiceError(err, generation)) {
         await this.publishStatus();

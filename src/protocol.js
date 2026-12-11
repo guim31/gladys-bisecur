@@ -247,7 +247,8 @@ export function parseTransition(payload) {
   let status;
   if (bit(6)) {
     status = bit(5) ? 'closing' : 'opening';
-  } else if (payload[3] !== 0) {
+  } else if ((payload[3] & 0x3f) !== 0) {
+    // Bits 6-7 of this byte may be flags (bisdk and halacs TODO): masked.
     if (target > position) status = 'opening';
     else if (target < position) status = 'closing';
     else if (position === 0) status = 'opening';

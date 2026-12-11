@@ -367,6 +367,27 @@ test('the "open too long" trigger fires once per milestone, from the first readi
   assert.equal(world.app.doors.get(0).fired.size, 0);
 });
 
+test('with a long refresh interval every milestone still fires; after an outage, only the longest', async (t) => {
+  const world = await createWorld({ config: { poll_interval: 600 } });
+  t.after(() => world.close());
+  Object.assign(world.gateway.drive(0), { status: 'open', position: 100 });
+  await createAll(world);
+  world.advance(600_000);
+  await world.app.runCycle();
+  const minutes = () =>
+    world.gladys.fake.sceneEvents
+      .filter((e) => e.key === 'door_open_too_long')
+      .map((e) => e.data.minutes);
+  assert.deepEqual(minutes(), [5, 10]);
+  world.gateway.state.silent = true;
+  world.advance(600_000);
+  await world.app.runCycle();
+  world.gateway.state.silent = false;
+  world.advance(3 * 3600_000);
+  await world.app.runCycle();
+  assert.deepEqual(minutes(), [5, 10, 120]);
+});
+
 test('a normal cycle writes nothing at info level', async (t) => {
   const world = await createWorld();
   t.after(() => world.close());

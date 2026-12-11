@@ -198,7 +198,9 @@ export class GatewayClient {
         this.waiter.onFrame(frame);
       } else {
         this.logger?.debug?.(`Unsolicited frame from the gateway: command ${frame.command}`);
-        if (frame.command === COMMANDS.LOGOUT) this.token = 0;
+        if (frame.command === COMMANDS.LOGOUT && frame.tag !== 0xff && frame.token === this.token) {
+          this.token = 0;
+        }
       }
     }
   }
@@ -246,7 +248,7 @@ export class GatewayClient {
           if (frame.command === COMMANDS.LOGOUT && !frame.response) {
             // Tag 0xFF: the gateway ends a stale session (before a login
             // answer). Any other: ours is over.
-            if (!login && frame.tag !== 0xff) {
+            if (!login && frame.tag !== 0xff && (!frame.token || frame.token === this.token)) {
               this.token = 0;
               const error = new GatewayError('session', 'the gateway ended the session');
               error.logout = true;
@@ -304,6 +306,9 @@ export class GatewayClient {
     if (!this.socket || !this.token) return;
     try {
       this.tag = (this.tag % 127) + 1;
+      // Counts for the spacing: the gateway resets a connection whose
+      // commands come less than ~100 ms apart.
+      this.lastSentAt = this.now();
       this.socket.write(
         encodeFrame({
           src: SOURCE_MAC,
@@ -333,7 +338,8 @@ export class GatewayClient {
         if (err.logout && !retryAfterLogout) {
           throw new GatewayError('network', 'the gateway ended the session during the command');
         }
-        this.sendLogout();
+        // After a LOGOUT of the gateway, the session is already over.
+        if (!err.logout) this.sendLogout();
         this.token = 0;
         await this.login();
         try {
