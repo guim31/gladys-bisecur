@@ -142,6 +142,7 @@ test('open on a closed door sends one impulse; open again sends nothing', async 
   assert.deepEqual(world.gateway.setStates(), [0, 0]);
   assert.equal(world.gateway.drive(0).status, 'stopped');
   // Stopped part way: open and close are refused, the direction is unknown.
+  world.advance(TIMINGS.settleMs);
   ack = await press(world, 0, 'close');
   assert.equal(ack.success, false);
   assert.match(ack.error.en, /stopped part way/);
@@ -149,6 +150,68 @@ test('open on a closed door sends one impulse; open again sends nothing', async 
   ack = await press(world, 0, 'impulse');
   assert.equal(ack.success, true);
   assert.deepEqual(world.gateway.setStates(), [0, 0, 0]);
+});
+
+test('two commands at the same time send one impulse', async (t) => {
+  const world = await createWorld({ connect: false });
+  t.after(() => world.close());
+  world.gladys.fake.config = allowed(world);
+  await world.gladys.connect();
+  await world.app.ready;
+  Object.assign(world.gateway.drive(0), { status: 'open', position: 100 });
+  await createAll(world);
+  const acks = await Promise.all([press(world, 0, 'close'), press(world, 0, 'close')]);
+  assert.deepEqual(world.gateway.setStates(), [0]);
+  assert.ok(acks.every((ack) => ack.success));
+  assert.equal(world.gateway.drive(0).status, 'closing');
+});
+
+test('just after an impulse, a drive still at its end is not pressed again', async (t) => {
+  const world = await createWorld({ connect: false });
+  t.after(() => world.close());
+  world.gladys.fake.config = allowed(world);
+  await world.gladys.connect();
+  await world.app.ready;
+  await createAll(world);
+  assert.equal((await press(world, 0, 'open')).success, true);
+  // The drive has not reported its movement yet.
+  Object.assign(world.gateway.drive(0), { status: 'closed', position: 0 });
+  const ack = await press(world, 0, 'open');
+  assert.equal(ack.success, false);
+  assert.deepEqual(world.gateway.setStates(), [0]);
+  world.advance(TIMINGS.settleMs);
+  assert.equal((await press(world, 0, 'open')).success, true);
+  assert.deepEqual(world.gateway.setStates(), [0, 0]);
+});
+
+test('a door with up and down channels: open and close use them, stop is refused', async (t) => {
+  const groups = [
+    {
+      id: 4,
+      name: 'Rolltor',
+      ports: [
+        { id: 5, type: 4 },
+        { id: 6, type: 5 },
+      ],
+    },
+  ];
+  const world = await createWorld({
+    connect: false,
+    gateway: { groups, rights: { [USER.id]: [4] } },
+  });
+  t.after(() => world.close());
+  world.gladys.fake.config = allowed(world);
+  await world.gladys.connect();
+  await world.app.ready;
+  await createAll(world);
+  assert.equal((await press(world, 4, 'open')).success, true);
+  assert.equal((await press(world, 4, 'close')).success, true);
+  assert.deepEqual(world.gateway.setStates(), [5, 6]);
+  for (const key of ['stop', 'impulse']) {
+    const ack = await press(world, 4, key);
+    assert.equal(ack.success, false, key);
+  }
+  assert.deepEqual(world.gateway.setStates(), [5, 6], 'never "up" for stop');
 });
 
 test('close reads the door right before sending: a stale reading never decides', async (t) => {

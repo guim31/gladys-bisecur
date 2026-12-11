@@ -36,6 +36,8 @@ export const TIMINGS = {
   fastWindowMs: 2 * 60 * 1000,
   /** A door whose drive gives no position is tried again after this. */
   feedbackRetryMs: 10 * 60 * 1000,
+  /** After an impulse, Open and Close wait this long for the drive to report its movement. */
+  settleMs: 5000,
   /** Consecutive PORT_ERROR answers before a door counts as without feedback. */
   portErrorsBeforeNoFeedback: 3,
   heartbeatMs: 6 * 60 * 60 * 1000,
@@ -79,6 +81,9 @@ export class BisecurApp {
     this.statusKey = undefined;
     this.timer = undefined;
     this.cycle = undefined;
+    /** Commands, one at a time. */
+    this.commandChain = Promise.resolve();
+    this.gatewayKey = undefined;
     /** Bumped by every start and stop: an answer of an older generation changes nothing. */
     this.generation = 0;
   }
@@ -92,6 +97,14 @@ export class BisecurApp {
     await this.cycle?.catch(() => {});
     await this.client?.close();
     this.config = normalizeConfig(rawConfig ?? (await this.gladys.getConfig()));
+    // Another gateway (or user): nothing of the previous one is kept, so a
+    // command never reaches a port id of another gateway.
+    const gatewayKey = JSON.stringify([this.config.address, this.config.mac, this.config.username]);
+    if (gatewayKey !== this.gatewayKey) {
+      this.gatewayKey = gatewayKey;
+      this.groups = [];
+      this.doors = new Map();
+    }
     this.client = missingSetting(this.config)
       ? undefined
       : new GatewayClient({
@@ -272,7 +285,7 @@ export class BisecurApp {
   /** The group id behind a device external id, when it belongs to this gateway. */
   groupIdOf(externalId) {
     const ref = groupOf(this.gladys, externalId);
-    if (!ref || (this.mac && ref.mac !== this.mac)) return undefined;
+    if (!ref || !this.mac || ref.mac !== this.mac) return undefined;
     return ref.groupId;
   }
 
@@ -323,7 +336,7 @@ export class BisecurApp {
 
   /** The gateway is unreachable: every created door says so. */
   async markOffline() {
-    if (!this.problem || this.problem === 'auth') return;
+    if (!this.problem) return;
     for (const id of this.createdGroupIds()) {
       const door = this.doorOf(id);
       if (door.online) {
@@ -365,20 +378,20 @@ export class BisecurApp {
     const door = this.doorOf(id);
     const now = this.now();
     const before = stateText(door, 'en');
-    const { main } = portsOf(group);
+    const { feedback } = portsOf(group);
     if (
-      main === undefined ||
+      feedback === undefined ||
       (door.feedback === false && now - door.readAt < TIMINGS.feedbackRetryMs)
     ) {
       door.online = true;
-      if (main === undefined) door.feedback = false;
+      if (feedback === undefined) door.feedback = false;
       await this.publishDoor(door);
       return true;
     }
     door.readAt = now;
     const generation = this.generation;
     try {
-      const reading = await this.client.getTransition(main);
+      const reading = await this.client.getTransition(feedback);
       if (generation !== this.generation) return false;
       this.noteRecovered();
       if (door.feedback === false) {
@@ -434,12 +447,11 @@ export class BisecurApp {
       // start fires after the chosen time of observation, never in a burst.
       door.openSince = now;
     }
-    for (const minutes of OPEN_MILESTONES) {
-      if (now - door.openSince >= minutes * 60_000 && !door.fired.has(minutes)) {
-        door.fired.add(minutes);
-        this.fireOpenTooLong(door, minutes);
-      }
-    }
+    // Only the longest milestone passed fires: after an outage, no burst.
+    const passed = OPEN_MILESTONES.filter((minutes) => now - door.openSince >= minutes * 60_000);
+    const fresh = passed.filter((minutes) => !door.fired.has(minutes));
+    for (const minutes of passed) door.fired.add(minutes);
+    if (fresh.length) this.fireOpenTooLong(door, fresh.at(-1));
   }
 
   fireOpenTooLong(door, minutes) {
@@ -546,13 +558,16 @@ export class BisecurApp {
       if (ports.extras[command] === undefined) throw new ActionFailure(MESSAGES.unknownCommand);
       return { port: ports.extras[command] };
     }
-    if (ports.main === undefined && ports.up === undefined && ports.down === undefined) {
-      throw new ActionFailure(MESSAGES.unknownCommand);
-    }
-    if (command === 'impulse') return { port: ports.main ?? ports.up ?? ports.down };
     if (command === 'open' && ports.up !== undefined) return { port: ports.up };
     if (command === 'close' && ports.down !== undefined) return { port: ports.down };
-    if (ports.main === undefined) throw new ActionFailure(MESSAGES.stateUnknown);
+    // Impulse and the guarded commands need the impulse port of the remote:
+    // never an up, down, partial or pedestrian port.
+    if (ports.main === undefined) {
+      throw new ActionFailure(
+        command === 'impulse' ? MESSAGES.unknownCommand : MESSAGES.stateUnknown,
+      );
+    }
+    if (command === 'impulse') return { port: ports.main };
 
     // A single impulse port: the drive goes open -> stop -> close -> stop.
     // The command is only sent when the position says what it will do.
@@ -560,6 +575,15 @@ export class BisecurApp {
     if (!reading) throw new ActionFailure(MESSAGES.stateUnknown);
     if (reading.fault && command !== 'stop') throw new ActionFailure(MESSAGES.fault);
     const { status } = reading;
+    // Just after an impulse the drive may still report its end position:
+    // a second impulse then would stop or reverse it.
+    if (
+      command !== 'stop' &&
+      !MOVING.includes(status) &&
+      this.now() - (door.impulseAt ?? -Infinity) < TIMINGS.settleMs
+    ) {
+      throw new ActionFailure(MESSAGES.moving);
+    }
     if (command === 'stop') {
       return MOVING.includes(status) ? { port: ports.main } : { done: MESSAGES.notMoving };
     }
@@ -573,8 +597,22 @@ export class BisecurApp {
     throw new ActionFailure(status === 'stopped' ? MESSAGES.stopped : MESSAGES.moving);
   }
 
-  /** Sends `command` to a door; throws an ActionFailure otherwise. */
+  /** Sends `command` to a door; resolves with the message, throws an ActionFailure otherwise. */
   async command(externalId, command, origin) {
+    return (await this.sendCommand(externalId, command, origin)).message;
+  }
+
+  /**
+   * Commands run one at a time: two presses arriving together never read the
+   * same state and both send an impulse. Resolves `{ message, sent }`.
+   */
+  sendCommand(externalId, command, origin) {
+    const run = this.commandChain.then(() => this.doCommand(externalId, command, origin));
+    this.commandChain = run.catch(() => {});
+    return run;
+  }
+
+  async doCommand(externalId, command, origin) {
     if (!this.config.allowCommands) {
       this.logger.info(`Command ${command} refused (${origin}): commands are disabled`);
       throw new ActionFailure(MESSAGES.commandsDisabled);
@@ -600,15 +638,24 @@ export class BisecurApp {
     }
     const door = this.doorOf(id);
     const generation = this.generation;
+    const client = this.client;
     try {
       const plan = await this.plan(command, door, portsOf(group));
       if (plan.done) {
         await this.publishDoor(door);
-        return plan.done;
+        return { message: plan.done, sent: false };
+      }
+      // The configuration may have changed during the reading.
+      if (generation !== this.generation || client !== this.client) {
+        throw new ActionFailure(MESSAGES.failed);
+      }
+      if (!this.config.allowCommands) {
+        throw new ActionFailure(MESSAGES.commandsDisabled);
       }
       this.logger.info(`Command ${command} for ${door.name} (${origin})`);
-      const reading = await this.client.setState(plan.port);
-      if (reading && plan.port === portsOf(group).main) this.track(door, reading, this.now());
+      door.impulseAt = this.now();
+      const reading = await client.setState(plan.port);
+      if (reading && plan.port === portsOf(group).feedback) this.track(door, reading, this.now());
     } catch (err) {
       if (err instanceof ActionFailure) throw err;
       this.logger.warn(`Command ${command} for ${door.name} failed: ${err.message}`);
@@ -623,7 +670,7 @@ export class BisecurApp {
     await this.publishDoor(door);
     this.refreshWidget();
     this.schedule(TIMINGS.fastPollMs);
-    return MESSAGES[command];
+    return { message: MESSAGES[command], sent: true };
   }
 
   async onSetValue(device, feature) {

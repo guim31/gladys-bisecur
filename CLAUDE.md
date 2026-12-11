@@ -295,3 +295,12 @@ tout est vérifié contre ces sources et un faux serveur, rien sur du vrai maté
 - Découverte UDP (4001/4002, diffusion) impossible dans le bac à sable : adresse saisie.
 - `GET_GROUPS` avec `FORUSER` = l'identifiant renvoyé par LOGIN : l'utilisateur ne voit que ses
   portes. Un groupe sans port de porte (lumière seule) n'est pas publié.
+- Chaque requête porte un **tag** (1 à 127) que la passerelle renvoie : seule la trame au même tag
+  est la réponse (une transition ne dit pas de quel port elle vient). Un LOGOUT au tag 0xFF est une
+  session périmée, pas la nôtre.
+- `SET_STATE` n'est **jamais rejoué** après un LOGOUT spontané (l'impulsion est peut-être déjà
+  partie) ; seul un refus du jeton à cette requête même provoque une reconnexion et un nouvel essai.
+- Les commandes passent **une à la fois** (lecture puis impulsion sous le même verrou), et Ouvrir
+  / Fermer sont refusés 5 s après une impulsion tant que la lecture ne montre pas le mouvement.
+- L'impulsion vient uniquement d'un port IMPULS, AUTO_CLOSE ou OPEN_DOOR ; une porte à canaux
+  « montée » / « descente » seuls n'a ni Arrêter ni Impulsion (jamais « montée » pour arrêter).

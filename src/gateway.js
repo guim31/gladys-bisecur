@@ -34,7 +34,8 @@ const UNKNOWN_MAC = '000000000000';
 
 /**
  * kind: 'network' (unreachable, closed), 'timeout', 'auth' (user or password
- * refused), 'session' (token refused), 'port' (no answer of the drive),
+ * refused), 'session' (token refused), 'denied' (refused after a fresh login),
+ * 'port' (no answer of the drive),
  * 'busy', 'protocol' (unreadable answer), 'gateway' (another error code).
  */
 export class GatewayError extends Error {
@@ -118,6 +119,7 @@ export class GatewayClient {
     this.queue = Promise.resolve();
     this.lastSentAt = 0;
     this.token = 0;
+    this.tag = 0;
     this.userId = undefined;
     this.closed = false;
   }
@@ -134,6 +136,11 @@ export class GatewayClient {
       }, this.timeoutMs);
       socket.once('connect', () => {
         clearTimeout(timer);
+        if (this.closed) {
+          socket.destroy();
+          reject(new GatewayError('network', 'client closed'));
+          return;
+        }
         socket.setNoDelay(true);
         this.reader.reset();
         this.socket = socket;
@@ -214,9 +221,13 @@ export class GatewayClient {
     const socket = await this.connect();
     const wait = this.lastSentAt + this.gapMs - this.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    if (this.socket !== socket || socket.destroyed) {
+    if (this.socket !== socket || socket.destroyed || this.closed) {
       throw new GatewayError('network', 'the gateway closed the connection');
     }
+    // A tag per request, echoed by the gateway: a late or pushed frame of
+    // another request (a transition does not name its port) is never taken.
+    this.tag = (this.tag % 127) + 1;
+    const tag = this.tag;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         // A late answer would be taken for the next one: new connection.
@@ -232,14 +243,19 @@ export class GatewayClient {
       const waiter = {
         reject: (err) => done(reject, err),
         onFrame: (frame) => {
-          if (frame.command === COMMANDS.ERROR) {
-            done(reject, errorOf(frame.payload[0]));
-          } else if (frame.command === COMMANDS.LOGOUT && !frame.response) {
-            // The gateway ends a stale session before a login answer, or ours.
-            if (!login) {
+          if (frame.command === COMMANDS.LOGOUT && !frame.response) {
+            // Tag 0xFF: the gateway ends a stale session (before a login
+            // answer). Any other: ours is over.
+            if (!login && frame.tag !== 0xff) {
               this.token = 0;
-              done(reject, new GatewayError('session', 'the gateway ended the session'));
+              const error = new GatewayError('session', 'the gateway ended the session');
+              error.logout = true;
+              done(reject, error);
             }
+          } else if (frame.tag !== tag) {
+            this.logger?.debug?.(`Ignored frame of another request: command ${frame.command}`);
+          } else if (frame.command === COMMANDS.ERROR) {
+            done(reject, errorOf(frame.payload[0]));
           } else if (accept(frame)) {
             done(resolve, frame);
           } else {
@@ -253,7 +269,7 @@ export class GatewayClient {
         encodeFrame({
           src: SOURCE_MAC,
           dst: this.mac ?? UNKNOWN_MAC,
-          tag: 0,
+          tag,
           token: this.token,
           command,
           payload,
@@ -283,19 +299,53 @@ export class GatewayClient {
     return session;
   }
 
-  /** Runs `call()` with a session; signs in again once when it was refused. */
-  withSession(call) {
+  /** LOGOUT of the current token, without waiting (frees its session slot). */
+  sendLogout() {
+    if (!this.socket || !this.token) return;
+    try {
+      this.tag = (this.tag % 127) + 1;
+      this.socket.write(
+        encodeFrame({
+          src: SOURCE_MAC,
+          dst: this.mac ?? UNKNOWN_MAC,
+          tag: this.tag,
+          token: this.token,
+          command: COMMANDS.LOGOUT,
+        }),
+      );
+    } catch {
+      // The session expires by itself.
+    }
+  }
+
+  /**
+   * Runs `call()` with a session; signs in again once when the gateway
+   * refused the token. `retryAfterLogout: false` (impulses): an unsolicited
+   * LOGOUT may come after the gateway already acted, so no second try.
+   */
+  withSession(call, { retryAfterLogout = true } = {}) {
     return this.enqueue(async () => {
       if (!this.token) await this.login();
       try {
         return await call();
       } catch (err) {
-        if (err instanceof GatewayError && err.kind === 'session') {
-          this.token = 0;
-          await this.login();
-          return call();
+        if (!(err instanceof GatewayError) || err.kind !== 'session') throw err;
+        if (err.logout && !retryAfterLogout) {
+          throw new GatewayError('network', 'the gateway ended the session during the command');
         }
-        throw err;
+        this.sendLogout();
+        this.token = 0;
+        await this.login();
+        try {
+          return await call();
+        } catch (again) {
+          // Refused right after a fresh login: the user lacks access, not a
+          // session problem.
+          if (again instanceof GatewayError && again.kind === 'session' && !again.logout) {
+            throw new GatewayError('denied', again.message, again.code);
+          }
+          throw again;
+        }
       }
     });
   }
@@ -352,49 +402,39 @@ export class GatewayClient {
    * a SET_STATE echo or with the transition of the drive (returned then).
    */
   setState(port) {
-    return this.withSession(async () => {
-      let frame;
-      try {
-        frame = await this.exchange(COMMANDS.SET_STATE, setStatePayload(port), {
-          accept: (f) =>
-            f.response &&
-            (f.command === COMMANDS.SET_STATE || f.command === COMMANDS.HM_GET_TRANSITION),
-        });
-      } catch (err) {
-        // PORT_ERROR: a drive learnt by copying a remote does not acknowledge,
-        // but the radio impulse went out and the door moves (halacs/BiSecur).
-        if (err instanceof GatewayError && err.code === 10) return undefined;
-        throw err;
-      }
-      if (frame.command === COMMANDS.HM_GET_TRANSITION) {
+    return this.withSession(
+      async () => {
+        let frame;
         try {
-          return parseTransition(frame.payload);
-        } catch {
-          return undefined;
+          frame = await this.exchange(COMMANDS.SET_STATE, setStatePayload(port), {
+            accept: (f) =>
+              f.response &&
+              (f.command === COMMANDS.SET_STATE || f.command === COMMANDS.HM_GET_TRANSITION),
+          });
+        } catch (err) {
+          // PORT_ERROR: a drive learnt by copying a remote does not acknowledge,
+          // but the radio impulse went out and the door moves (halacs/BiSecur).
+          if (err instanceof GatewayError && err.code === 10) return undefined;
+          throw err;
         }
-      }
-      return undefined;
-    });
+        if (frame.command === COMMANDS.HM_GET_TRANSITION) {
+          try {
+            return parseTransition(frame.payload);
+          } catch {
+            return undefined;
+          }
+        }
+        return undefined;
+      },
+      { retryAfterLogout: false },
+    );
   }
 
   /** LOGOUT (frees the session slot), then closes the connection. */
   async close() {
     if (this.closed) return;
     const socket = this.socket;
-    if (socket && this.token) {
-      try {
-        socket.write(
-          encodeFrame({
-            src: SOURCE_MAC,
-            dst: this.mac ?? UNKNOWN_MAC,
-            token: this.token,
-            command: COMMANDS.LOGOUT,
-          }),
-        );
-      } catch {
-        // Closing anyway.
-      }
-    }
+    this.sendLogout();
     this.closed = true;
     this.token = 0;
     if (socket) {

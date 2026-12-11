@@ -178,6 +178,21 @@ export function createFakeGateway({
       case COMMANDS.SET_STATE: {
         const port = request.payload[0];
         impulse(port);
+        if (state.logoutOnSetState) {
+          // The impulse went out, then the gateway ends the session.
+          state.tokens.delete(request.token);
+          return send(socket, request, COMMANDS.LOGOUT, Buffer.alloc(0), { token: 0 });
+        }
+        if (state.strayTransition) {
+          // A frame of another request first (another tag): never the answer.
+          send(
+            socket,
+            request,
+            COMMANDS.HM_GET_TRANSITION | RESPONSE,
+            transitionBytes({ position: 50, status: 'stopped' }),
+            { tag: (request.tag % 127) + 1 },
+          );
+        }
         if (noFeedbackPorts.includes(port)) return error(socket, request, 10);
         return send(
           socket,

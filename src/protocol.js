@@ -242,16 +242,21 @@ export function parseTransition(payload) {
   const hcp = payload[6] | (payload[7] << 8);
   const bit = (n) => (hcp & (1 << n)) !== 0;
   const fault = (payload[2] & 0x80) !== 0 || bit(4);
+  // As bisdk: moving when the HCP says so or a drive time runs (the end bits
+  // may still say "closed" for a moment after the drive starts).
   let status;
   if (bit(6)) {
     status = bit(5) ? 'closing' : 'opening';
+  } else if (payload[3] !== 0) {
+    if (target > position) status = 'opening';
+    else if (target < position) status = 'closing';
+    else if (position === 0) status = 'opening';
+    else if (position === 100) status = 'closing';
+    else status = 'stopped';
   } else if (bit(1)) {
     status = 'closed';
   } else if (bit(0)) {
     status = 'open';
-  } else if (target !== position && payload[3] > 0) {
-    // No HCP bit (some drives): the target says where it goes.
-    status = target < position ? 'closing' : 'opening';
   } else if (position === 0) {
     status = 'closed';
   } else if (position === 100) {

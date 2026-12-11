@@ -59,21 +59,27 @@ export const isDoorGroup = (group) => group.ports.some((port) => DOOR_PORTS.incl
 const portOf = (group, type) => group.ports.find((port) => port.type === type)?.id;
 
 /**
- * The ports a group uses: `main` (impulse and position feedback), `up` and
- * `down` (dedicated directions), and the extra buttons.
+ * The ports a group uses: `main` (the impulse of the remote, undefined when
+ * the group has none), `up` and `down` (dedicated directions), `feedback`
+ * (the port read for the position) and the extra buttons. Up, down, partial
+ * and pedestrian ports are never used as the impulse: Stop on an up/down
+ * door would otherwise press "up".
  */
 export function portsOf(group) {
   let main;
   for (const type of MAIN_PORTS) {
     main ??= portOf(group, type);
   }
-  main ??= group.ports.find((port) => DOOR_PORTS.includes(port.type))?.id;
+  const up = portOf(group, P.UP);
+  const down = portOf(group, P.DOWN);
+  const feedback =
+    main ?? up ?? down ?? group.ports.find((port) => DOOR_PORTS.includes(port.type))?.id;
   const extras = {};
   for (const [key, type] of Object.entries(EXTRA_PORTS)) {
     const id = portOf(group, type);
     if (id !== undefined && id !== main) extras[key] = id;
   }
-  return { main, up: portOf(group, P.UP), down: portOf(group, P.DOWN), extras };
+  return { main, up, down, feedback, extras };
 }
 
 /** `[{ key, spec }]` of a group, in a stable order. */

@@ -85,6 +85,8 @@ test('the scene action: success, refusal, unknown door', async (t) => {
   assert.equal(ack.success, true);
   assert.deepEqual(ack.data, { outputs: { sent: true } });
   assert.deepEqual(world.gateway.setStates(), [2]);
+  ack = await world.gladys.fake.sceneAction('door_command', { device, command: 'open' });
+  assert.deepEqual(ack.data, { outputs: { sent: false } }, 'opening already: nothing sent');
   ack = await world.gladys.fake.sceneAction('door_command', { device, command: 'close' });
   assert.equal(ack.success, false);
   assert.ok(ack.error.fr);

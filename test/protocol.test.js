@@ -104,6 +104,8 @@ test('the transition says where the door is and where it goes', () => {
   assert.equal(bare(80, 80), 'stopped');
   assert.equal(bare(80, 200, 10), 'opening');
   assert.equal(bare(80, 0, 10), 'closing');
+  // A drive time runs while the end bit still says closed: moving.
+  assert.equal(parseTransition(Buffer.from([0, 0, 0, 6, 1, 8, 0x02, 0x02])).status, 'opening');
   // Error flag.
   assert.equal(parseTransition(Buffer.from([0, 0, 0x80, 0, 1, 8, 2, 2])).fault, true);
 });

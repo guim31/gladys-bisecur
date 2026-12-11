@@ -9,8 +9,9 @@ export const SCENE_ACTION_KEYS = ['door_command'];
 export function createSceneActions(app) {
   return {
     door_command: async (fields = {}) => {
-      await app.command(fields.device, fields.command, 'scene');
-      return { sent: true };
+      // `sent: false`: nothing was needed (already closed, not moving).
+      const { sent } = await app.sendCommand(fields.device, fields.command, 'scene');
+      return { sent };
     },
   };
 }

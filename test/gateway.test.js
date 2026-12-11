@@ -87,6 +87,26 @@ test('an impulse answers with the transition of the drive', async (t) => {
   assert.deepEqual(world.gateway.setStates(), [0]);
 });
 
+test('an impulse is never sent twice when the session ends during it', async (t) => {
+  const world = await setup();
+  t.after(() => world.close());
+  await world.client.getGroups();
+  world.gateway.state.logoutOnSetState = true;
+  await assert.rejects(world.client.setState(0), { kind: 'network' });
+  assert.deepEqual(world.gateway.setStates(), [0]);
+  world.gateway.state.logoutOnSetState = false;
+  // The next request signs in again.
+  assert.equal((await world.client.getTransition(0)).status, 'opening');
+});
+
+test('a frame with another tag is never taken as the answer', async (t) => {
+  const world = await setup();
+  t.after(() => world.close());
+  world.gateway.state.strayTransition = true;
+  const reading = await world.client.setState(0);
+  assert.equal(reading.status, 'opening');
+});
+
 test('a silent gateway times out, then a new connection works', async (t) => {
   const world = await setup();
   t.after(() => world.close());
