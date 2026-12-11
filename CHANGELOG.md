@@ -10,6 +10,8 @@ the notes of the version's GitHub Release.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-11
+
 ### Added
 
 - Hörmann garage doors and gates through the BiSecur gateway, over the local
@@ -24,3 +26,6 @@ the notes of the version's GitHub Release.
   a garage door", dashboard widget "Garage door".
 - "Test the connection" action: gateway MAC and doors of the user.
 - English, French, German and Spanish texts and documentation.
+
+[Unreleased]: https://github.com/guim31/gladys-bisecur/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/guim31/gladys-bisecur/releases/tag/v1.0.0
